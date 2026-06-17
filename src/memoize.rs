@@ -119,7 +119,13 @@ pub fn register_evictor(evict: fn(usize)) {
 /// Must be a power of two so that `key & (SHARDS - 1)` selects a shard. A single
 /// memoized function called from many threads would otherwise serialize on one
 /// lock; sharding by key spreads that contention `SHARDS`-ways.
-const SHARDS: usize = 16;
+///
+/// WebAssembly is single-threaded, so there is never any contention to spread
+/// there: it uses a single shard to avoid the empty-shard memory overhead.
+#[cfg(not(target_family = "wasm"))]
+const SHARDS: usize = 32;
+#[cfg(target_family = "wasm")]
+const SHARDS: usize = 1;
 
 /// A cache for a single memoized function, split into independently locked
 /// shards keyed on the low bits of the input hash.
