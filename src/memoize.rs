@@ -51,8 +51,12 @@ where
         state.finish128().as_u128()
     };
 
+    // Select the shard that owns this key. Distinct keys are spread across
+    // shards, so threads working on different keys rarely contend on a lock.
+    let shard = &cache.0.shards[(key as usize) & (SHARDS - 1)];
+
     // Check if there is a cached output.
-    if let Some(entry) = cache.0.read().lookup(key, &input) {
+    if let Some(entry) = shard.read().lookup(key, &input) {
         // Replay mutations.
         for call in &entry.mutable {
             input.call_mut(call);
@@ -71,7 +75,7 @@ where
     let output = func(input);
 
     // Insert the result into the cache.
-    match cache.0.write().insert(key, constraint, output.clone()) {
+    match shard.write().insert(key, constraint, output.clone()) {
         Ok(()) => {}
         Err(InsertError::AlreadyExists) => {
             // A concurrent call with the same arguments may have inserted
@@ -110,8 +114,29 @@ pub fn register_evictor(evict: fn(usize)) {
     EVICTORS.write().push(evict);
 }
 
-/// A cache for a single memoized function.
-pub struct Cache<C, Out>(LazyLock<RwLock<CacheData<C, Out>>>);
+/// The number of shards each memoized function's cache is split into.
+///
+/// Must be a power of two so that `key & (SHARDS - 1)` selects a shard. A single
+/// memoized function called from many threads would otherwise serialize on one
+/// lock; sharding by key spreads that contention `SHARDS`-ways.
+const SHARDS: usize = 16;
+
+/// A cache for a single memoized function, split into independently locked
+/// shards keyed on the low bits of the input hash.
+pub struct Cache<C, Out>(LazyLock<Sharded<C, Out>>);
+
+/// A sharded set of cache partitions.
+pub struct Sharded<C, Out> {
+    shards: [RwLock<CacheData<C, Out>>; SHARDS],
+}
+
+impl<C, Out> Default for Sharded<C, Out> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(CacheData::default())),
+        }
+    }
+}
 
 impl<C: 'static, Out: 'static> Cache<C, Out> {
     /// Create an empty cache.
@@ -119,13 +144,15 @@ impl<C: 'static, Out: 'static> Cache<C, Out> {
     /// It must take an initialization function because the `evict` fn
     /// pointer cannot be passed as an argument otherwise the function
     /// passed to `Lazy::new` is a closure and not a function pointer.
-    pub const fn new(init: fn() -> RwLock<CacheData<C, Out>>) -> Self {
+    pub const fn new(init: fn() -> Sharded<C, Out>) -> Self {
         Self(LazyLock::new(init))
     }
 
     /// Evict all entries whose age is larger than or equal to `max_age`.
     pub fn evict(&self, max_age: usize) {
-        self.0.write().evict(max_age);
+        for shard in &self.0.shards {
+            shard.write().evict(max_age);
+        }
     }
 }
 
