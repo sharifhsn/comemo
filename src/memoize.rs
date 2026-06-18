@@ -123,7 +123,15 @@ pub fn evict(max_age: usize) {
 /// Register an eviction function in the global list.
 pub fn register_evictor(evict: fn(usize)) {
     EVICTORS.write().push(evict);
+    // Count memoized functions so the per-shard budget can be divided by the
+    // true total shard count (`SHARDS * functions`), not just `SHARDS`.
+    #[cfg(feature = "eviction")]
+    NUM_FUNCTIONS.fetch_add(1, Ordering::Relaxed);
 }
+
+/// The number of memoized functions whose caches have been initialized.
+#[cfg(feature = "eviction")]
+static NUM_FUNCTIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// The global cache budget (total entries across all memoized functions).
 /// `usize::MAX` means unbounded (the default), so eviction is inert until the
@@ -157,10 +165,34 @@ static LIVE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 /// The current number of live cached entries across all memoized functions.
 ///
-/// Useful for choosing or monitoring a budget (see [`set_max_entries`]).
+/// Useful for choosing or monitoring a budget (see [`set_capacity`]).
 #[cfg(feature = "eviction")]
 pub fn entry_count() -> usize {
     LIVE_ENTRIES.load(Ordering::Relaxed)
+}
+
+/// Cumulative number of entries ever inserted (never decremented).
+#[cfg(feature = "eviction")]
+static TOTAL_INSERTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Cumulative number of distinct entries that ever produced a cache hit.
+#[cfg(feature = "eviction")]
+static EVER_HIT: AtomicUsize = AtomicUsize::new(0);
+
+/// Total entries ever inserted this process (live or since-evicted).
+///
+/// Together with [`ever_hit_count`], quantifies how much of a workload is true
+/// bloat (`total_inserted - ever_hit_count`, never reused → reclaimable for free)
+/// versus genuine working set (reclaimable only at a recompute cost).
+#[cfg(feature = "eviction")]
+pub fn total_inserted() -> usize {
+    TOTAL_INSERTED.load(Ordering::Relaxed)
+}
+
+/// Number of entries that produced at least one cache hit before eviction.
+#[cfg(feature = "eviction")]
+pub fn ever_hit_count() -> usize {
+    EVER_HIT.load(Ordering::Relaxed)
 }
 
 /// The number of shards each memoized function's cache is split into.
@@ -245,6 +277,12 @@ struct CacheEntry<C, Out> {
     /// Set under the shared read lock, so atomic.
     #[cfg(feature = "eviction")]
     referenced: AtomicBool,
+    /// Second-chance (CLOCK) bit: an old never-hit entry selected for eviction is
+    /// marked instead of dropped the first time, giving it one eviction cycle of
+    /// grace to receive a distant (e.g. cross-pass) first hit. Touched only under
+    /// the write lock, so a plain bool suffices.
+    #[cfg(feature = "eviction")]
+    examined: bool,
 }
 
 impl<C, Out: 'static> CacheData<C, Out> {
@@ -275,8 +313,12 @@ impl<C, Out: 'static> CacheData<C, Out> {
             #[cfg(feature = "eviction")]
             {
                 entry.tick.store(self.tick, Ordering::Relaxed);
-                if !entry.referenced.load(Ordering::Relaxed) {
-                    entry.referenced.store(true, Ordering::Relaxed);
+                // Mark as reused on the first hit, and count it once (the thread
+                // that flips the bit wins the race, so the count is exact).
+                if !entry.referenced.load(Ordering::Relaxed)
+                    && !entry.referenced.swap(true, Ordering::Relaxed)
+                {
+                    EVER_HIT.fetch_add(1, Ordering::Relaxed);
                 }
             }
         })
@@ -309,11 +351,14 @@ impl<C, Out: 'static> CacheData<C, Out> {
                 // New entries are unproven: never-hit until they produce a hit.
                 #[cfg(feature = "eviction")]
                 referenced: AtomicBool::new(false),
+                #[cfg(feature = "eviction")]
+                examined: false,
             },
         );
         #[cfg(feature = "eviction")]
         if result.is_ok() {
             LIVE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+            TOTAL_INSERTED.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
@@ -338,13 +383,19 @@ impl<C, Out: 'static> CacheData<C, Out> {
             self.backoff -= 1;
             return;
         }
-        // Fair share of the global budget for this shard; also the scan cadence.
-        let share = (cap / SHARDS).max(1);
-        self.backoff = share as u32;
+        let len = self.tree.len();
+        // Rate-limit the O(n) scan relative to shard size, so an all-hot shard
+        // (nothing to reclaim) is amortized O(1). Decoupled from the cold cap.
+        self.backoff = (len / 8).max(1) as u32;
 
-        // Bound this shard's never-hit population to `low`, evicting the oldest
-        // cold entries first (probationary LRU). Hit entries are always kept.
+        // Fair share of the GLOBAL budget for *this* shard: divide by the true
+        // total shard count (`SHARDS * functions`), so the budget binds to the
+        // nominal value instead of ~`cap * functions`.
+        let nfuncs = NUM_FUNCTIONS.load(Ordering::Relaxed).max(1);
+        let share = (cap / (SHARDS * nfuncs)).max(1);
         let low = share - share / 8;
+
+        // Ages of this shard's never-hit ("cold") entries.
         let now = self.tick;
         let mut cold_ages: Vec<u32> = self
             .tree
@@ -352,18 +403,31 @@ impl<C, Out: 'static> CacheData<C, Out> {
             .filter(|e| !e.referenced.load(Ordering::Relaxed))
             .map(|e| now.wrapping_sub(e.tick.load(Ordering::Relaxed)))
             .collect();
-
         if cold_ages.len() <= low {
             return; // little cold here (e.g. an all-hot shard): leave it alone
         }
 
-        // Keep the `low` newest cold entries; drop older cold ones.
+        // Threshold separating the `low` newest cold entries (kept) from older
+        // ones (eviction candidates).
         cold_ages.select_nth_unstable(low);
         let threshold = cold_ages[low];
-        let before = self.tree.len();
+
+        let before = len;
         self.tree.retain(|e| {
-            e.referenced.load(Ordering::Relaxed)
-                || now.wrapping_sub(e.tick.load(Ordering::Relaxed)) < threshold
+            if e.referenced.load(Ordering::Relaxed) {
+                return true; // hit -> protected
+            }
+            if now.wrapping_sub(e.tick.load(Ordering::Relaxed)) < threshold {
+                return true; // young cold -> spared (probationary LRU)
+            }
+            // Old cold: give it one cycle of grace (second chance) so a distant
+            // first hit can still rescue it; evict only if already examined.
+            if e.examined {
+                false
+            } else {
+                e.examined = true;
+                true
+            }
         });
         LIVE_ENTRIES.fetch_sub(before - self.tree.len(), Ordering::Relaxed);
     }
