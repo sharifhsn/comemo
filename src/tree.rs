@@ -193,6 +193,19 @@ impl<C, T> CallTree<C, T> {
         self.start.retain(|_, node| exists(*node));
     }
 
+    /// The number of cached values (leaves) in the tree.
+    #[cfg(feature = "eviction")]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.leaves.len()
+    }
+
+    /// Iterates over the cached values.
+    #[cfg(feature = "eviction")]
+    pub fn values(&self) -> impl Iterator<Item = &T> {
+        self.leaves.iter().map(|(_, node)| &node.value)
+    }
+
     /// Checks a few invariants of the data structure.
     #[cfg(test)]
     fn assert_consistency(&self) {

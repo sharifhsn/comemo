@@ -44,6 +44,10 @@ keywords = { workspace = true }
 default = ["macros"]
 macros = ["dep:comemo-macros"]
 testing = []
+# Size-bounded within-compile eviction: cap entries per memoized function and
+# evict least-recently-used ones during calls (see `set_max_entries`).
+# Output-transparent. Experimental; off by default.
+eviction = []
 
 [dependencies]
 comemo-macros = { workspace = true, optional = true }
@@ -61,3 +65,8 @@ serial_test = { workspace = true }
 name = "tests"
 path = "tests/tests.rs"
 required-features = ["macros", "testing"]
+
+[[test]]
+name = "eviction"
+path = "tests/eviction.rs"
+required-features = ["macros", "testing", "eviction"]

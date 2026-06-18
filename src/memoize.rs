@@ -1,4 +1,6 @@
 use std::sync::LazyLock;
+#[cfg(feature = "eviction")]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
@@ -75,18 +77,27 @@ where
     let output = func(input);
 
     // Insert the result into the cache.
-    match shard.write().insert(key, constraint, output.clone()) {
-        Ok(()) => {}
-        Err(InsertError::AlreadyExists) => {
-            // A concurrent call with the same arguments may have inserted
-            // a value in the meantime. That's okay.
+    {
+        let mut data = shard.write();
+        match data.insert(key, constraint, output.clone()) {
+            Ok(()) => {}
+            Err(InsertError::AlreadyExists) => {
+                // A concurrent call with the same arguments may have inserted
+                // a value in the meantime. That's okay.
+            }
+            Err(InsertError::MissingCall) => {
+                // A missing call indicates a bug from a comemo user. See the
+                // documentation for `InsertError::MissingCall` for more details.
+                #[cfg(debug_assertions)]
+                panic!("comemo: memoized function is non-deterministic");
+            }
         }
-        Err(InsertError::MissingCall) => {
-            // A missing call indicates a bug from a comemo user. See the
-            // documentation for `InsertError::MissingCall` for more details.
-            #[cfg(debug_assertions)]
-            panic!("comemo: memoized function is non-deterministic");
-        }
+
+        // Enforce the size budget for this shard, while we already hold its
+        // write lock. Eviction never reaches across shards or takes another
+        // lock, so it cannot deadlock.
+        #[cfg(feature = "eviction")]
+        data.evict_over_budget();
     }
 
     #[cfg(feature = "testing")]
@@ -112,6 +123,36 @@ pub fn evict(max_age: usize) {
 /// Register an eviction function in the global list.
 pub fn register_evictor(evict: fn(usize)) {
     EVICTORS.write().push(evict);
+}
+
+/// The per-function entry budget. `usize::MAX` means unbounded (the default),
+/// so size eviction is inert until the embedder opts in via [`set_max_entries`].
+#[cfg(feature = "eviction")]
+static CAPACITY: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Set the maximum number of cached entries kept **per memoized function**.
+///
+/// Once a function's cache exceeds this, its least-recently-used entries are
+/// evicted *during* memoized calls (not just between, like [`evict`]). This
+/// bounds peak memory within a single long-running computation. Because
+/// memoization is pure, eviction only ever causes a later recompute — never a
+/// different result. Total memory is bounded by roughly this times the number of
+/// memoized functions. Pass `usize::MAX` to disable.
+#[cfg(feature = "eviction")]
+pub fn set_max_entries(max: usize) {
+    CAPACITY.store(max, Ordering::Relaxed);
+}
+
+/// The total number of live cached entries across all memoized functions.
+#[cfg(feature = "eviction")]
+static LIVE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+
+/// The current number of live cached entries across all memoized functions.
+///
+/// Useful for choosing or monitoring a budget (see [`set_max_entries`]).
+#[cfg(feature = "eviction")]
+pub fn entry_count() -> usize {
+    LIVE_ENTRIES.load(Ordering::Relaxed)
 }
 
 /// The number of shards each memoized function's cache is split into.
@@ -166,6 +207,12 @@ impl<C: 'static, Out: 'static> Cache<C, Out> {
 pub struct CacheData<C, Out> {
     /// Maps from hashes to memoized results.
     tree: CallTree<C, CacheEntry<C, Out>>,
+    /// A per-shard logical clock, incremented on each insert. Stamped onto an
+    /// entry's `tick` when it is inserted or hit, giving a cheap recency order
+    /// for size eviction without a per-hit shared counter. Read under the shard
+    /// read lock, written only under the write lock, so a plain field suffices.
+    #[cfg(feature = "eviction")]
+    tick: u32,
 }
 
 /// A memoized result.
@@ -176,16 +223,24 @@ struct CacheEntry<C, Out> {
     mutable: Vec<C>,
     /// How many evictions have passed since the entry has last been used.
     age: AtomicUsize,
+    /// The `tick` at the entry's most recent insert or hit (recency for size
+    /// eviction). Atomic because hits refresh it under the shared read lock.
+    #[cfg(feature = "eviction")]
+    tick: AtomicU32,
 }
 
 impl<C, Out: 'static> CacheData<C, Out> {
     /// Evict all entries whose age is larger than or equal to `max_age`.
     fn evict(&mut self, max_age: usize) {
+        #[cfg(feature = "eviction")]
+        let before = self.tree.len();
         self.tree.retain(|entry| {
             let age = entry.age.get_mut();
             *age += 1;
             *age <= max_age
         });
+        #[cfg(feature = "eviction")]
+        LIVE_ENTRIES.fetch_sub(before - self.tree.len(), Ordering::Relaxed);
     }
 
     /// Look for a matching entry in the cache.
@@ -194,9 +249,13 @@ impl<C, Out: 'static> CacheData<C, Out> {
         C: Call,
         In: Input<'a, Call = C>,
     {
-        self.tree
-            .get(key, |c| input.call(c))
-            .inspect(|entry| entry.age.store(0, Ordering::SeqCst))
+        self.tree.get(key, |c| input.call(c)).inspect(|entry| {
+            entry.age.store(0, Ordering::SeqCst);
+            // Refresh recency for size eviction. `self.tick` is read-only here
+            // (the shard read lock excludes a concurrent insert that writes it).
+            #[cfg(feature = "eviction")]
+            entry.tick.store(self.tick, Ordering::Relaxed);
+        })
     }
 
     /// Insert an entry into the cache.
@@ -210,16 +269,79 @@ impl<C, Out: 'static> CacheData<C, Out> {
         C: Call,
     {
         let (immutable, mutable) = constraint.take();
-        self.tree.insert(
+        #[cfg(feature = "eviction")]
+        {
+            self.tick = self.tick.wrapping_add(1);
+        }
+        let result = self.tree.insert(
             key,
             immutable,
-            CacheEntry { output, mutable, age: AtomicUsize::new(0) },
-        )
+            CacheEntry {
+                output,
+                mutable,
+                age: AtomicUsize::new(0),
+                #[cfg(feature = "eviction")]
+                tick: AtomicU32::new(self.tick),
+            },
+        );
+        #[cfg(feature = "eviction")]
+        if result.is_ok() {
+            LIVE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Evict least-recently-used entries if this shard exceeds its budget.
+    ///
+    /// Called under the shard's write lock during `insert`. Keeps the newest
+    /// `low` entries by recency `tick`. Hysteresis (drop to 7/8 of the cap) means
+    /// this runs about once per `cap/8` inserts, so it is amortized O(1) per
+    /// insert despite the O(n) sweep.
+    #[cfg(feature = "eviction")]
+    fn evict_over_budget(&mut self) {
+        let cap = CAPACITY.load(Ordering::Relaxed);
+        if cap == usize::MAX {
+            return;
+        }
+
+        // Apportion the per-function budget evenly across shards. Uniform key
+        // hashing keeps the shards balanced, so this stays close to the global
+        // cap without any cross-shard coordination.
+        let high = (cap / SHARDS).max(1);
+        let len = self.tree.len();
+        if len <= high {
+            return;
+        }
+
+        let low = high - high / 8;
+        let now = self.tick;
+
+        // Recency = how long ago (in inserts) the entry was last touched; older
+        // = larger. Find the threshold separating the `low` newest from the rest.
+        let mut ages: Vec<u32> = self
+            .tree
+            .values()
+            .map(|e| now.wrapping_sub(e.tick.load(Ordering::Relaxed)))
+            .collect();
+        ages.select_nth_unstable(low);
+        let threshold = ages[low];
+
+        // Keep entries at least as recent as the threshold. Ties are kept, so we
+        // may retain slightly more than `low`; this never over-evicts, so a
+        // genuinely hot working set degrades gracefully instead of being cleared.
+        self.tree
+            .retain(|e| now.wrapping_sub(e.tick.load(Ordering::Relaxed)) <= threshold);
+
+        LIVE_ENTRIES.fetch_sub(len - self.tree.len(), Ordering::Relaxed);
     }
 }
 
 impl<C, Out> Default for CacheData<C, Out> {
     fn default() -> Self {
-        Self { tree: CallTree::new() }
+        Self {
+            tree: CallTree::new(),
+            #[cfg(feature = "eviction")]
+            tick: 0,
+        }
     }
 }
