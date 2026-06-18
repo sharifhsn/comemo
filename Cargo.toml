@@ -70,3 +70,7 @@ required-features = ["macros", "testing"]
 name = "eviction"
 path = "tests/eviction.rs"
 required-features = ["macros", "testing", "eviction"]
+
+[[example]]
+name = "eviction_demo"
+required-features = ["eviction"]

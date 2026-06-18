@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 #[cfg(feature = "eviction")]
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
@@ -125,22 +125,30 @@ pub fn register_evictor(evict: fn(usize)) {
     EVICTORS.write().push(evict);
 }
 
-/// The per-function entry budget. `usize::MAX` means unbounded (the default),
-/// so size eviction is inert until the embedder opts in via [`set_max_entries`].
+/// The global cache budget (total entries across all memoized functions).
+/// `usize::MAX` means unbounded (the default), so eviction is inert until the
+/// embedder opts in via [`set_capacity`].
 #[cfg(feature = "eviction")]
 static CAPACITY: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Set the maximum number of cached entries kept **per memoized function**.
+/// Set the total number of cached entries kept across all memoized functions.
 ///
-/// Once a function's cache exceeds this, its least-recently-used entries are
-/// evicted *during* memoized calls (not just between, like [`evict`]). This
-/// bounds peak memory within a single long-running computation. Because
-/// memoization is pure, eviction only ever causes a later recompute — never a
-/// different result. Total memory is bounded by roughly this times the number of
-/// memoized functions. Pass `usize::MAX` to disable.
+/// Once the global cache exceeds this, **never-hit** entries are evicted *during*
+/// memoized calls (not just between, like [`evict`]), oldest first. Entries that
+/// have produced a hit are protected, so a heavily-reused working set is never
+/// shed just for being large — only keys that never recur (bloat) are reclaimed,
+/// wherever they live. Because memoization is pure, eviction only ever forces a
+/// later recompute, never a different result. Pass `usize::MAX` to disable.
 #[cfg(feature = "eviction")]
-pub fn set_max_entries(max: usize) {
-    CAPACITY.store(max, Ordering::Relaxed);
+pub fn set_capacity(max_entries: usize) {
+    CAPACITY.store(max_entries, Ordering::Relaxed);
+}
+
+/// Deprecated alias for [`set_capacity`]. The budget is now a global total
+/// (across all functions), not per-function.
+#[cfg(feature = "eviction")]
+pub fn set_max_entries(max_entries: usize) {
+    set_capacity(max_entries);
 }
 
 /// The total number of live cached entries across all memoized functions.
@@ -213,6 +221,11 @@ pub struct CacheData<C, Out> {
     /// read lock, written only under the write lock, so a plain field suffices.
     #[cfg(feature = "eviction")]
     tick: u32,
+    /// Inserts to skip before the next eviction scan, rate-limiting the O(n)
+    /// sweep so an all-hot shard (nothing to reclaim) costs almost nothing.
+    /// Touched only under the write lock.
+    #[cfg(feature = "eviction")]
+    backoff: u32,
 }
 
 /// A memoized result.
@@ -227,6 +240,11 @@ struct CacheEntry<C, Out> {
     /// eviction). Atomic because hits refresh it under the shared read lock.
     #[cfg(feature = "eviction")]
     tick: AtomicU32,
+    /// Whether this entry has ever produced a cache hit. Reuse signal for
+    /// eviction: never-hit entries are reclaimed first, hit entries are kept.
+    /// Set under the shared read lock, so atomic.
+    #[cfg(feature = "eviction")]
+    referenced: AtomicBool,
 }
 
 impl<C, Out: 'static> CacheData<C, Out> {
@@ -251,10 +269,16 @@ impl<C, Out: 'static> CacheData<C, Out> {
     {
         self.tree.get(key, |c| input.call(c)).inspect(|entry| {
             entry.age.store(0, Ordering::SeqCst);
-            // Refresh recency for size eviction. `self.tick` is read-only here
-            // (the shard read lock excludes a concurrent insert that writes it).
+            // Refresh recency and mark the entry as reused, for size eviction.
+            // `self.tick` is read-only here (the shard read lock excludes a
+            // concurrent insert that writes it).
             #[cfg(feature = "eviction")]
-            entry.tick.store(self.tick, Ordering::Relaxed);
+            {
+                entry.tick.store(self.tick, Ordering::Relaxed);
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
+            }
         })
     }
 
@@ -282,6 +306,9 @@ impl<C, Out: 'static> CacheData<C, Out> {
                 age: AtomicUsize::new(0),
                 #[cfg(feature = "eviction")]
                 tick: AtomicU32::new(self.tick),
+                // New entries are unproven: never-hit until they produce a hit.
+                #[cfg(feature = "eviction")]
+                referenced: AtomicBool::new(false),
             },
         );
         #[cfg(feature = "eviction")]
@@ -291,48 +318,54 @@ impl<C, Out: 'static> CacheData<C, Out> {
         result
     }
 
-    /// Evict least-recently-used entries if this shard exceeds its budget.
+    /// Reclaim never-hit ("cold") entries from this shard when the global cache
+    /// is over budget. Entries that have produced a hit are protected, so a
+    /// heavily-reused working set is never evicted just for being large — only
+    /// bloat (keys that never recur) is reclaimed.
     ///
-    /// Called under the shard's write lock during `insert`. Keeps the newest
-    /// `low` entries by recency `tick`. Hysteresis (drop to 7/8 of the cap) means
-    /// this runs about once per `cap/8` inserts, so it is amortized O(1) per
-    /// insert despite the O(n) sweep.
+    /// Called under the shard's write lock during `insert`; it touches only this
+    /// shard and takes no other lock, so it cannot deadlock. The O(n) scan is
+    /// rate-limited by `backoff` (reset to the shard's fair share after a scan),
+    /// so an all-hot shard with nothing to reclaim costs almost nothing.
     #[cfg(feature = "eviction")]
     fn evict_over_budget(&mut self) {
         let cap = CAPACITY.load(Ordering::Relaxed);
-        if cap == usize::MAX {
+        if cap == usize::MAX || LIVE_ENTRIES.load(Ordering::Relaxed) <= cap {
             return;
         }
 
-        // Apportion the per-function budget evenly across shards. Uniform key
-        // hashing keeps the shards balanced, so this stays close to the global
-        // cap without any cross-shard coordination.
-        let high = (cap / SHARDS).max(1);
-        let len = self.tree.len();
-        if len <= high {
+        if self.backoff > 0 {
+            self.backoff -= 1;
             return;
         }
+        // Fair share of the global budget for this shard; also the scan cadence.
+        let share = (cap / SHARDS).max(1);
+        self.backoff = share as u32;
 
-        let low = high - high / 8;
+        // Bound this shard's never-hit population to `low`, evicting the oldest
+        // cold entries first (probationary LRU). Hit entries are always kept.
+        let low = share - share / 8;
         let now = self.tick;
-
-        // Recency = how long ago (in inserts) the entry was last touched; older
-        // = larger. Find the threshold separating the `low` newest from the rest.
-        let mut ages: Vec<u32> = self
+        let mut cold_ages: Vec<u32> = self
             .tree
             .values()
+            .filter(|e| !e.referenced.load(Ordering::Relaxed))
             .map(|e| now.wrapping_sub(e.tick.load(Ordering::Relaxed)))
             .collect();
-        ages.select_nth_unstable(low);
-        let threshold = ages[low];
 
-        // Keep entries at least as recent as the threshold. Ties are kept, so we
-        // may retain slightly more than `low`; this never over-evicts, so a
-        // genuinely hot working set degrades gracefully instead of being cleared.
-        self.tree
-            .retain(|e| now.wrapping_sub(e.tick.load(Ordering::Relaxed)) <= threshold);
+        if cold_ages.len() <= low {
+            return; // little cold here (e.g. an all-hot shard): leave it alone
+        }
 
-        LIVE_ENTRIES.fetch_sub(len - self.tree.len(), Ordering::Relaxed);
+        // Keep the `low` newest cold entries; drop older cold ones.
+        cold_ages.select_nth_unstable(low);
+        let threshold = cold_ages[low];
+        let before = self.tree.len();
+        self.tree.retain(|e| {
+            e.referenced.load(Ordering::Relaxed)
+                || now.wrapping_sub(e.tick.load(Ordering::Relaxed)) < threshold
+        });
+        LIVE_ENTRIES.fetch_sub(before - self.tree.len(), Ordering::Relaxed);
     }
 }
 
@@ -342,6 +375,8 @@ impl<C, Out> Default for CacheData<C, Out> {
             tree: CallTree::new(),
             #[cfg(feature = "eviction")]
             tick: 0,
+            #[cfg(feature = "eviction")]
+            backoff: 0,
         }
     }
 }

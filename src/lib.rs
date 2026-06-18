@@ -102,7 +102,7 @@ pub mod testing;
 pub use crate::constraint::Constraint;
 pub use crate::memoize::evict;
 #[cfg(feature = "eviction")]
-pub use crate::memoize::{entry_count, set_max_entries};
+pub use crate::memoize::{entry_count, set_capacity, set_max_entries};
 pub use crate::track::{Track, Tracked, TrackedMut};
 
 #[cfg(feature = "macros")]
