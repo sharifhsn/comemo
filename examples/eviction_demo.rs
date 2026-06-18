@@ -26,7 +26,7 @@ fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "unique".into());
     let cap: Option<usize> = std::env::args().nth(2).and_then(|s| s.parse().ok());
     if let Some(c) = cap {
-        comemo::set_max_entries(c);
+        comemo::set_capacity(c); // global budget (total entries)
     }
 
     let start = Instant::now();
@@ -43,6 +43,19 @@ fn main() {
             for _ in 0..1000u32 {
                 for k in 0..1000u32 {
                     checksum = checksum.wrapping_add(cell(k, 0)[0] as u64);
+                }
+            }
+        }
+        // Mixed: a hot reused set interleaved with a cold unique grid — the case
+        // count cannot handle. Reuse-aware eviction should reclaim the cold grid
+        // and keep the hot set (so the hot set keeps hitting).
+        "mixed" => {
+            for round in 0..200u32 {
+                for k in 0..500u32 {
+                    checksum = checksum.wrapping_add(cell(k, 0)[0] as u64); // hot
+                }
+                for c in 0..2000u32 {
+                    checksum = checksum.wrapping_add(cell(1000 + c, round)[0] as u64); // cold
                 }
             }
         }
