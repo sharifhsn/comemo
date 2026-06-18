@@ -65,8 +65,12 @@ fn main() {
         }
     }
 
+    let inserted = comemo::total_inserted();
+    let hit = comemo::ever_hit_count();
+    let never_hit_pct = 100.0 * (inserted - hit) as f64 / inserted.max(1) as f64;
     println!(
-        "mode={mode:<7} cap={:<8} wall={:.3}s entries={} checksum={checksum}",
+        "mode={mode:<7} cap={:<8} wall={:.3}s entries={} inserted={inserted} \
+         never_hit={never_hit_pct:.0}% checksum={checksum}",
         cap.map(|c| c.to_string()).unwrap_or_else(|| "none".into()),
         start.elapsed().as_secs_f64(),
         comemo::entry_count(),
