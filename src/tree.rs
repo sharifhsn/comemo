@@ -2,6 +2,8 @@ use std::fmt::{self, Debug};
 use std::hash::Hash;
 
 use rustc_hash::FxHashMap;
+
+use crate::passhash::U128Map;
 use slab::Slab;
 
 use crate::constraint::CallSequence;
@@ -18,7 +20,7 @@ pub struct CallTree<C, T> {
     /// Leaf nodes, directly storing outputs.
     leaves: Slab<LeafNode<T>>,
     /// The initial node for the given key hash.
-    start: FxHashMap<u128, NodeId>,
+    start: U128Map<NodeId>,
     /// Maps from parent nodes to child nodes. The key is a pair of an inner
     /// node ID and a return hash for that call. The value is the node to
     /// transition to.
@@ -51,7 +53,7 @@ impl<C, T> CallTree<C, T> {
             inner: Slab::new(),
             leaves: Slab::new(),
             edges: FxHashMap::default(),
-            start: FxHashMap::default(),
+            start: U128Map::default(),
         }
     }
 }
